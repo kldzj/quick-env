@@ -11,7 +11,6 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/kldzj/quick-env/internal/environ"
 	"github.com/kldzj/quick-env/internal/prompt"
 )
 
@@ -48,10 +47,11 @@ func maskTargets(vars map[string]string) map[string]string {
 	return targets
 }
 
-func setPreview(name, value, old string) string {
+// setPreview shows what will be saved, with a note on what it replaces or overrides.
+func setPreview(name, value, note string) string {
 	preview := name + "=" + prompt.Mask(value)
-	if old != "" {
-		preview += "  (replaces " + prompt.Mask(old) + ")"
+	if note != "" {
+		preview += "  (" + note + ")"
 	}
 	return preview
 }
@@ -91,16 +91,34 @@ func parseRun(args []string) (noMask bool, command []string, err error) {
 	return noMask, args[i:], nil
 }
 
-// onlyValidNames drops names that aren't plain variable names. They come from the
-// keyring, and qenv env's output gets eval'd.
-func onlyValidNames(vars map[string]string) map[string]string {
-	valid := map[string]string{}
-	for name, value := range vars {
-		if environ.ValidName(name) {
-			valid[name] = value
+// parseFlags splits args into the flags in known (by name, "--name", or "-" and
+// its first letter) and everything else, wherever the flags sit. After "--",
+// everything is left over.
+func parseFlags(args []string, known ...string) (map[string]bool, []string, error) {
+	flags := map[string]bool{}
+	rest := []string{}
+	for i, arg := range args {
+		if arg == "--" {
+			rest = append(rest, args[i+1:]...)
+			break
+		}
+		if len(arg) < 2 || arg[0] != '-' {
+			rest = append(rest, arg)
+			continue
+		}
+		matched := false
+		for _, name := range known {
+			if arg == "--"+name || arg == "-"+name[:1] {
+				flags[name] = true
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return nil, nil, fmt.Errorf("unknown option %s", arg)
 		}
 	}
-	return valid
+	return flags, rest, nil
 }
 
 // forwardSignal decides whether qenv run passes sig on to the command. In a

@@ -16,6 +16,14 @@ func TestMask(t *testing.T) {
 		{"abcdefgh3f9a", "••••••••3f9a"}, // exactly 12: tail shown
 		{"abcdefg3f9a", "••••••••"},      // 11: too short to show a tail
 		{"αβγδεζηθικλμ", "••••••••ικλμ"}, // tail is 4 characters, not 4 bytes
+		// A value another program saved can hold terminal escapes; its tail is
+		// shown only when every character of it is printable.
+		{"abcdefgh\x1b[2J", "••••••••"},
+		{"abcdefghijk\a", "••••••••"},
+		{"abcdefghijk\u202e", "••••••••"}, // right-to-left override
+		{"abcdefghijk\xff", "••••••••"},   // not UTF-8
+		{"abcdefgh 3f9a", "••••••••3f9a"},
+		{"abcdefghij a", "••••••••ij a"}, // a space is printable
 	}
 	for _, tt := range tests {
 		if got := Mask(tt.secret); got != tt.want {

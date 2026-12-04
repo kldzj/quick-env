@@ -26,9 +26,10 @@ const (
 
 var errNotSaved = errors.New("the keychain didn't save the value (is it locked?)")
 
-// Keyring keeps each variable as a generic password (service "qenv", account
-// NAME) through Apple's security command. The Keychain then always sees the same
-// Apple-signed program, so it doesn't ask again after every qenv update.
+// Keyring keeps each variable as a generic password (account NAME, service
+// "qenv" for global values and serviceName(folder) for a folder's) through
+// Apple's security command. The Keychain then always sees the same Apple-signed
+// program, so it doesn't ask again after every qenv update.
 type Keyring struct {
 	keychain    string
 	interactive bool
@@ -56,20 +57,21 @@ func Open(interactive bool) (*Keyring, error) {
 
 func (k *Keyring) Close() {}
 
-func (k *Keyring) Set(name, value string) error {
-	if !safeToken(name) {
-		return fmt.Errorf("%q can't be used as a name", name)
+func (k *Keyring) Set(e Entry, value string) error {
+	if err := CheckFolder(e.Folder); err != nil {
+		return err
 	}
-	// Fed through stdin, so the value never shows up in ps. The quotes keep the
-	// label's space; every other word is plain.
-	line := fmt.Sprintf("add-generic-password -U -a %s -s %s -l 'qenv: %s' -w %s %s\n",
-		name, application, name, encodeValue(value), k.keychain)
+	line, err := addCommand(e, value, k.keychain)
+	if err != nil {
+		return err
+	}
+	// Fed through stdin, so the value never shows up in ps.
 	if _, err := k.security(line, "-i"); err != nil {
 		// Its message could quote the line, value included.
 		return errNotSaved
 	}
 	// security -i reports success even when it fails, so check.
-	got, err := k.Get(name)
+	got, err := k.Get(e)
 	if errors.Is(err, ErrLocked) {
 		return err
 	}
@@ -79,39 +81,55 @@ func (k *Keyring) Set(name, value string) error {
 	return nil
 }
 
-func (k *Keyring) Get(name string) (string, error) {
-	out, err := k.security("", "find-generic-password", "-a", name, "-s", application, "-w", k.keychain)
+func (k *Keyring) Get(e Entry) (string, error) {
+	if err := CheckFolder(e.Folder); err != nil {
+		return "", err
+	}
+	out, err := k.security("", "find-generic-password", "-a", e.Name, "-s", serviceName(e.Folder), "-w", k.keychain)
 	if err != nil {
 		return "", err
 	}
 	return decodeValue(strings.TrimSuffix(out, "\n")), nil
 }
 
-// All reads every saved variable. Listing works even while the keychain is
-// locked, reading values doesn't: then it returns what it has with ErrLocked.
-func (k *Keyring) All() (map[string]string, error) {
+// Entries lists every saved entry. Listing works even while the keychain is
+// locked, and reads no values.
+func (k *Keyring) Entries() ([]Entry, error) {
 	out, err := k.security("", "dump-keychain", k.keychain)
 	if err != nil {
 		return nil, err
 	}
-	all := map[string]string{}
-	for _, name := range parseDump(out) {
-		value, err := k.Get(name)
-		if errors.Is(err, ErrNotFound) {
-			continue // removed in the meantime
-		}
-		if err != nil {
-			return all, err
-		}
-		all[name] = value
-	}
-	return all, nil
+	return unique(dumpEntries(out)), nil
 }
 
-func (k *Keyring) Delete(name string) error {
+// Read returns the values of those entries that are saved. Reading values from a
+// locked keychain fails: then it stops and returns what it has with the error.
+func (k *Keyring) Read(entries []Entry) (map[Entry]string, error) {
+	values := map[Entry]string{}
+	for _, e := range entries {
+		if CheckFolder(e.Folder) != nil {
+			continue // can't have been saved
+		}
+		value, err := k.Get(e)
+		if errors.Is(err, ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return values, err
+		}
+		values[e] = value
+	}
+	return values, nil
+}
+
+// Delete removes the entry, and any duplicates of it.
+func (k *Keyring) Delete(e Entry) error {
+	if err := CheckFolder(e.Folder); err != nil {
+		return err
+	}
 	// security deletes one match at a time; keep going so no duplicate survives.
 	for i := 0; i < maxDuplicates; i++ {
-		_, err := k.security("", "delete-generic-password", "-a", name, "-s", application, k.keychain)
+		_, err := k.security("", "delete-generic-password", "-a", e.Name, "-s", serviceName(e.Folder), k.keychain)
 		if errors.Is(err, ErrNotFound) {
 			if i == 0 {
 				return ErrNotFound

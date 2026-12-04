@@ -3,9 +3,11 @@
 package main
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -15,6 +17,7 @@ import (
 	"golang.org/x/term"
 
 	"github.com/kldzj/quick-env/internal/environ"
+	"github.com/kldzj/quick-env/internal/folder"
 	"github.com/kldzj/quick-env/internal/keyring"
 	"github.com/kldzj/quick-env/internal/prompt"
 	"github.com/kldzj/quick-env/internal/redact"
@@ -23,16 +26,25 @@ import (
 const usage = `qenv keeps secrets in your keyring as environment variables.
 
 usage:
-  qenv set NAME            ask for a value and save it
-  qenv ls                  list saved variables, masked
-  qenv rm NAME ...         delete saved variables
+  qenv set [-g|-p] NAME    ask for a value and save it for this project
+                           (-g: for every folder; -p: make this folder a project)
+  qenv ls [--all]          list what commands here get, masked (--all: everything saved)
+  qenv rm [-g] NAME ...    delete this project's values (-g: global ones)
+  qenv mv OLD [NEW]        move a folder's values after moving or re-cloning it
+  qenv forget FOLDER [NAME ...]
+                           delete a folder's values (all of them, or just these)
   qenv get NAME            print a value, e.g. "$(qenv get API_TOKEN)"
   qenv run [--no-mask] [--] COMMAND ...
-                           run a command with all saved variables set
+                           run a command with the values for this folder set
   qenv env                 print export lines: eval "$(qenv env)"
 
-qenv run replaces saved values with [qenv:NAME] in output that isn't going to
-a terminal (a pipe, a file, a coding agent). --no-mask turns that off.
+A project is the git repository you're in (with all its worktrees), or a folder
+you gave values with qenv set -p. Its values apply in every folder inside it and
+win over global ones; the nearest folder wins. Outside any project, set and rm
+act on global values.
+
+qenv run replaces the values it passes with [qenv:NAME] in output that isn't
+going to a terminal (a pipe, a file, a coding agent). --no-mask turns that off.
 `
 
 func main() {
@@ -55,6 +67,10 @@ func run(args []string) int {
 		return cmdList(rest)
 	case "rm":
 		return cmdRemove(rest)
+	case "mv":
+		return cmdMove(rest)
+	case "forget":
+		return cmdForget(rest)
 	case "get":
 		return cmdGet(rest)
 	case "env":
@@ -72,6 +88,11 @@ func usageError(msg string) int {
 }
 
 func fail(err error) int {
+	return refuse(errText(err))
+}
+
+// errText words an error for the screen.
+func errText(err error) string {
 	msg := err.Error()
 	switch {
 	case errors.Is(err, keyring.ErrUnavailable):
@@ -81,6 +102,11 @@ func fail(err error) int {
 	case errors.Is(err, keyring.ErrLocked):
 		msg = "the keyring is locked"
 	}
+	return msg
+}
+
+// refuse fails a command with msg.
+func refuse(msg string) int {
 	fmt.Fprintf(os.Stderr, "qenv: %s\n", msg)
 	return 1
 }
@@ -90,47 +116,175 @@ func notSaved(name string) int {
 	return 1
 }
 
-func cmdSet(args []string) int {
-	if len(args) != 1 {
-		return usageError("usage: qenv set NAME")
+// cantTell fails a command that needs to know which folder it runs in, say
+// because the folder was deleted under the shell.
+func cantTell(err error) int {
+	return refuse(cantTellText(err))
+}
+
+func cantTellText(err error) string {
+	why := err.Error()
+	if errors.Is(err, fs.ErrNotExist) {
+		why = "it no longer exists"
 	}
-	name := args[0]
+	return "can't tell which folder this is: " + why
+}
+
+// here is what a command knows about where it runs.
+type here struct {
+	k     *keyring.Keyring
+	place folder.Place
+	ix    index
+}
+
+// openHere opens the keyring and indexes what's saved, without reading any
+// values. Not interactive, a locked keyring still gives whatever isn't locked.
+// The caller closes h.k.
+func openHere(interactive bool, place folder.Place) (*here, error) {
+	k, err := keyring.Open(interactive)
+	if err != nil {
+		return nil, err
+	}
+	entries, err := k.Entries()
+	if err != nil && (interactive || !errors.Is(err, keyring.ErrLocked)) {
+		k.Close()
+		return nil, err
+	}
+	return &here{k: k, place: place, ix: newIndex(entries)}, nil
+}
+
+// openCurrent is openHere for the folder the command runs in, unlocking the
+// keyring if need be. It returns h and exit code 0, or, having said what went
+// wrong, nil and the exit code. The caller closes h.k.
+func openCurrent() (*here, int) {
+	place, err := folder.Here()
+	if err != nil {
+		return nil, cantTell(err)
+	}
+	h, err := openHere(true, place)
+	if err != nil {
+		return nil, fail(err)
+	}
+	return h, 0
+}
+
+// project is where set and rm act unless told otherwise.
+func (h *here) project() string { return thisProject(h.place, h.ix) }
+
+// values reads what commands here get. Along with an error, it returns whatever
+// it could read.
+func (h *here) values() (map[string]string, error) {
+	return appliedValues(h.place.Layers, h.ix, h.k.Read)
+}
+
+// load reads what commands in place get.
+func load(interactive bool, place folder.Place) (map[string]string, error) {
+	h, err := openHere(interactive, place)
+	if err != nil {
+		return nil, err
+	}
+	defer h.k.Close()
+	return h.values()
+}
+
+func cmdSet(args []string) int {
+	const use = "usage: qenv set [-g|-p] NAME"
+	flags, rest, err := parseFlags(args, "global", "project")
+	switch {
+	case err != nil:
+		return usageError(err.Error() + "\n" + use)
+	case flags["global"] && flags["project"]:
+		return usageError("-g and -p can't be combined")
+	case len(rest) != 1:
+		return usageError(use)
+	}
+	name := rest[0]
 	if !environ.ValidName(name) {
 		return usageError(fmt.Sprintf("%q is not a valid variable name", name))
 	}
-	// Open the keyring first, so a problem there doesn't cost you a paste.
-	k, err := keyring.Open(true)
+	place, err := folder.Here()
+	if err != nil {
+		return cantTell(err)
+	}
+	// Only -p can name your home folder or /: refuse before the keyring opens,
+	// so no unlock dialog comes up just for that.
+	if flags["project"] {
+		if why := whyCantHold(cmp.Or(place.Repo, place.Dir)); why != "" {
+			return cantSave(why, name)
+		}
+	}
+	// Open the keyring before asking, so a problem there doesn't cost you a paste.
+	h, err := openHere(true, place)
 	if err != nil {
 		return fail(err)
 	}
-	defer k.Close()
-	old, err := k.Get(name)
-	if err != nil && !errors.Is(err, keyring.ErrNotFound) {
+	defer h.k.Close()
+	target := h.project()
+	switch {
+	case flags["global"]:
+		target = keyring.Global
+	case flags["project"]:
+		target = cmp.Or(place.Repo, place.Dir)
+	}
+	if why := whyCantHold(target); why != "" {
+		return cantSave(why, name)
+	}
+	note, err := h.setNote(target, name)
+	if err != nil {
 		return fail(err)
 	}
 
-	value, err := askValue(name, old)
+	value, err := askValue(name, note, saveAction(target))
 	if errors.Is(err, prompt.ErrCancelled) {
 		return 130
 	}
 	if err != nil {
 		return fail(err)
 	}
-	if err := k.Set(name, value); err != nil {
+	e := keyring.Entry{Folder: target, Name: name}
+	if err := h.k.Set(e, value); err != nil {
 		return fail(err)
 	}
-	fmt.Fprintf(os.Stderr, "saved %s · use it with: qenv run -- COMMAND\n", name)
+	h.ix.add(e)
+	fmt.Fprintln(os.Stderr, afterSave(target, h.place.Layers, h.ix, name))
 	return 0
 }
 
-func askValue(name, old string) (string, error) {
+// cantSave refuses saving name where it can't be saved, for the reason why.
+func cantSave(why, name string) int {
+	return refuse(why + " · save globally with: qenv set -g " + name)
+}
+
+// setNote is the preview's note on saving name at target: the value it
+// replaces, or else the one it overrides here.
+func (h *here) setNote(target, name string) (string, error) {
+	from, ok := target, h.ix.has(target, name)
+	if !ok {
+		from, ok = shadowed(target, h.place.Layers, h.ix, name)
+	}
+	if !ok {
+		return "", nil
+	}
+	value, err := h.k.Get(keyring.Entry{Folder: from, Name: name})
+	switch {
+	case errors.Is(err, keyring.ErrNotFound):
+		return "", nil // deleted meanwhile
+	case err != nil:
+		return "", err
+	case from == target:
+		return replacesNote(value), nil
+	}
+	return overridesNote(from, value), nil
+}
+
+func askValue(name, note, action string) (string, error) {
 	s, err := prompt.Open()
 	if err != nil {
 		return "", err
 	}
 	defer s.Close()
 	values, err := s.Ask([]string{name})
-	if err == nil && !s.Confirm(setPreview(name, values[0], old), "save") {
+	if err == nil && !s.Confirm(setPreview(name, values[0], note), action) {
 		err = prompt.ErrCancelled
 	}
 	if err != nil {
@@ -141,12 +295,30 @@ func askValue(name, old string) (string, error) {
 }
 
 func cmdList(args []string) int {
-	if len(args) != 0 {
-		return usageError("usage: qenv ls")
+	const use = "usage: qenv ls [--all]"
+	flags, rest, err := parseFlags(args, "all")
+	switch {
+	case err != nil:
+		return usageError(err.Error() + "\n" + use)
+	case len(rest) != 0:
+		return usageError(use)
+	case flags["all"]:
+		return listAll()
 	}
-	vars, err := loadAll()
+	h, code := openCurrent()
+	if h == nil {
+		return code
+	}
+	defer h.k.Close()
+	vars, err := h.values()
 	if err != nil {
 		return fail(err)
+	}
+	// Outside any project no folder applies either (the nearest one with values
+	// would be the project), so the listing is v0.1's.
+	if project := h.project(); project != keyring.Global {
+		fmt.Print(projectListing(project, h.place.Layers, h.ix, vars))
+		return 0
 	}
 	if len(vars) == 0 {
 		fmt.Fprintln(os.Stderr, "no saved variables · add one with: qenv set NAME")
@@ -157,25 +329,36 @@ func cmdList(args []string) int {
 }
 
 func cmdRemove(args []string) int {
-	if len(args) == 0 {
-		return usageError("usage: qenv rm NAME ...")
+	const use = "usage: qenv rm [-g] NAME ..."
+	flags, names, err := parseFlags(args, "global")
+	switch {
+	case err != nil:
+		return usageError(err.Error() + "\n" + use)
+	case len(names) == 0:
+		return usageError(use)
 	}
-	k, err := keyring.Open(true)
-	if err != nil {
-		return fail(err)
+	h, code := openCurrent()
+	if h == nil {
+		return code
 	}
-	defer k.Close()
-	code := 0
-	for _, name := range args {
-		err := k.Delete(name)
-		if errors.Is(err, keyring.ErrNotFound) {
-			code = notSaved(name)
+	defer h.k.Close()
+	target := h.project()
+	if flags["global"] {
+		target = keyring.Global
+	}
+	for _, name := range names {
+		if !h.ix.has(target, name) {
+			fmt.Fprintf(os.Stderr, "qenv: %s\n", notOwn(target, h.place.Layers, h.ix, name))
+			code = 1
 			continue
 		}
-		if err != nil {
+		e := keyring.Entry{Folder: target, Name: name}
+		// Gone already (removed meanwhile) is as good as removed.
+		if err := h.k.Delete(e); err != nil && !errors.Is(err, keyring.ErrNotFound) {
 			return fail(err)
 		}
-		fmt.Fprintf(os.Stderr, "removed %s\n", name)
+		h.ix.remove(e)
+		fmt.Fprintln(os.Stderr, afterRemove(target, h.place.Layers, h.ix, name))
 	}
 	return code
 }
@@ -184,14 +367,19 @@ func cmdGet(args []string) int {
 	if len(args) != 1 {
 		return usageError("usage: qenv get NAME")
 	}
-	k, err := keyring.Open(true)
-	if err != nil {
-		return fail(err)
+	name := args[0]
+	h, code := openCurrent()
+	if h == nil {
+		return code
 	}
-	defer k.Close()
-	value, err := k.Get(args[0])
+	defer h.k.Close()
+	found := providers(h.place.Layers, h.ix, name)
+	if len(found) == 0 {
+		return notSaved(name)
+	}
+	value, err := h.k.Get(keyring.Entry{Folder: found[0], Name: name})
 	if errors.Is(err, keyring.ErrNotFound) {
-		return notSaved(args[0])
+		return notSaved(name)
 	}
 	if err != nil {
 		return fail(err)
@@ -204,24 +392,16 @@ func cmdGet(args []string) int {
 // cmdEnv is meant to run at shell start, so it never asks for anything and never
 // complains: whatever it can't read just isn't loaded.
 func cmdEnv() int {
-	k, err := keyring.Open(false)
+	place, err := folder.Here()
 	if err != nil {
-		return 0
+		place = folder.Place{} // say the folder was deleted: no layers, so global values only
 	}
-	defer k.Close()
-	vars, _ := k.All()
-	fmt.Print(exportScript(onlyValidNames(vars)))
+	vars, _ := load(false, place)
+	fmt.Print(exportScript(vars))
+	// $(qenv env) waits for stdout to close, and a look at a .git file stuck in
+	// the kernel (see folder's budget) can keep qenv from exiting a while longer.
+	os.Stdout.Close()
 	return 0
-}
-
-func loadAll() (map[string]string, error) {
-	k, err := keyring.Open(true)
-	if err != nil {
-		return nil, err
-	}
-	defer k.Close()
-	vars, err := k.All()
-	return onlyValidNames(vars), err
 }
 
 func cmdRun(args []string) int {
@@ -229,12 +409,16 @@ func cmdRun(args []string) int {
 	if err != nil {
 		return usageError(err.Error() + "\nusage: qenv run [--no-mask] [--] COMMAND ...")
 	}
+	place, err := folder.Here()
+	if err != nil {
+		return cantTell(err)
+	}
 	path, err := exec.LookPath(command[0])
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "qenv: command not found: %s\n", command[0])
 		return 127
 	}
-	vars, err := loadAll()
+	vars, err := load(true, place)
 	if err != nil {
 		return fail(err)
 	}

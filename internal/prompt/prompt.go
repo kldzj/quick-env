@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"unicode"
 	"unicode/utf8"
 
 	"golang.org/x/term"
@@ -81,14 +82,22 @@ func (s *Session) discardPending() {
 }
 
 // Mask hides a secret, showing its last 4 characters only when it's long
-// enough that they don't give much of it away.
+// enough that they don't give much of it away, and they're all printable: a
+// value another program saved could hold escape sequences for the terminal.
 func Mask(secret string) string {
 	const dots = "••••••••"
 	r := []rune(secret)
 	if len(r) < 12 {
 		return dots
 	}
-	return dots + string(r[len(r)-4:])
+	tail := r[len(r)-4:]
+	for _, c := range tail {
+		// Bytes that aren't UTF-8 come out as RuneError, which is printable.
+		if !unicode.IsPrint(c) || c == utf8.RuneError {
+			return dots
+		}
+	}
+	return dots + string(tail)
 }
 
 // Style wraps s in an ANSI SGR code ("1" bold, "2" dim) unless NO_COLOR is set.

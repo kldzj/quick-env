@@ -39,10 +39,30 @@ func TestSetPreview(t *testing.T) {
 	if got, want := setPreview("HF_TOKEN", "hf_secretvalue1234", ""), "HF_TOKEN=••••••••1234"; got != want {
 		t.Errorf("new: %q, want %q", got, want)
 	}
-	got := setPreview("HF_TOKEN", "hf_secretvalue1234", "hf_oldvalue99abcd")
+	got := setPreview("HF_TOKEN", "hf_secretvalue1234", replacesNote("hf_oldvalue99abcd"))
 	want := "HF_TOKEN=••••••••1234  (replaces ••••••••abcd)"
 	if got != want {
 		t.Errorf("replacing: %q, want %q", got, want)
+	}
+}
+
+func TestParseFlags(t *testing.T) {
+	for _, args := range [][]string{{"-g", "NAME"}, {"NAME", "--global"}} {
+		flags, rest, err := parseFlags(args, "global")
+		if err != nil || !reflect.DeepEqual(flags, map[string]bool{"global": true}) || !reflect.DeepEqual(rest, []string{"NAME"}) {
+			t.Errorf("parseFlags(%q) = %v, %q, %v", args, flags, rest, err)
+		}
+	}
+	if _, _, err := parseFlags([]string{"-x", "N"}, "global"); err == nil || err.Error() != "unknown option -x" {
+		t.Errorf("-x: err = %v, want unknown option -x", err)
+	}
+	flags, rest, err := parseFlags([]string{"--all"}, "all")
+	if err != nil || !reflect.DeepEqual(flags, map[string]bool{"all": true}) || !reflect.DeepEqual(rest, []string{}) {
+		t.Errorf("--all = %v, %q, %v", flags, rest, err)
+	}
+	_, rest, err = parseFlags([]string{"--", "-g"}, "global")
+	if err != nil || !reflect.DeepEqual(rest, []string{"-g"}) {
+		t.Errorf("after --: %q, %v", rest, err)
 	}
 }
 
@@ -81,20 +101,6 @@ func TestParseRun(t *testing.T) {
 		if _, _, err := parseRun(args); err == nil {
 			t.Errorf("parseRun(%q): want an error", args)
 		}
-	}
-}
-
-// Names come back from the keyring, where anything that can write it could plant
-// one; `eval "$(qenv env)"` must never run a name as shell code.
-func TestOnlyValidNamesDropsAnythingElse(t *testing.T) {
-	got := onlyValidNames(map[string]string{
-		"API_TOKEN":          "a",
-		"x; touch /tmp/pwnd": "b",
-		"$(id)":              "c",
-		"1BAD":               "d",
-	})
-	if want := map[string]string{"API_TOKEN": "a"}; !reflect.DeepEqual(got, want) {
-		t.Errorf("onlyValidNames = %v, want %v", got, want)
 	}
 }
 
