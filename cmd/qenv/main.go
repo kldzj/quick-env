@@ -44,7 +44,7 @@ win over global ones; the nearest folder wins. Outside any project, set and rm
 act on global values.
 
 qenv run replaces the values it passes with [qenv:NAME] in output that isn't
-going to a terminal (a pipe, a file, a coding agent). --no-mask turns that off.
+going to a terminal, such as a pipe or a file. --no-mask turns that off.
 `
 
 func main() {

@@ -166,8 +166,10 @@ func cmdMove(args []string) int {
 			return code
 		}
 		defer h.k.Close()
-		// Outside any project, that's the folder mv runs in.
-		to = cmp.Or(h.project(), h.place.Dir)
+		// The repository mv runs in, or else the folder itself. Never a folder
+		// further up that has values: the values being moved aren't its, and
+		// every folder in it would get them.
+		to = cmp.Or(h.place.Repo, h.place.Dir)
 		if why := whyCantReceive(to); why != "" {
 			return refuse(why)
 		}

@@ -554,8 +554,10 @@ else:
     check("ls --all: flags a folder that no longer exists",
           code == 0 and r.returncode == 0 and gone in r.stdout.decode(), (out, r))
 
-    # 2
-    r = qenv("mv", shop, cwd=shop_moved)
+    # 2: from a subfolder, as the values go to the repository, not the folder mv runs in
+    shop_moved_src = os.path.join(shop_moved, "src")
+    os.makedirs(shop_moved_src)
+    r = qenv("mv", shop, cwd=shop_moved_src)
     check("mv OLD in the moved repository: moves the values to it",
           r.returncode == 0 and r.stderr.decode() == f"moved DATABASE_URL from {disp(shop)} to {disp(shop_moved)}\n", r)
     got = vals(shop_moved)
@@ -612,6 +614,40 @@ else:
     check("mv with relative folders: and back",
           r.returncode == 0 and r.stderr.decode() == f"moved DATABASE_URL from {disp(plain_new)} to {disp(shop3)}\n"
           and got.startswith("postgres://shop-1111|"), (r, got))
+
+    # Outside a repository, NEW is the folder mv runs in even inside a folder with
+    # values: those aren't the values being moved, and every folder in it would
+    # get the moved ones.
+    clients = os.path.join(T, "clients")
+    old_thing, thing, sibling = os.path.join(T, "old-thing"), os.path.join(clients, "thing"), os.path.join(clients, "sibling")
+    for d in (old_thing, sibling):
+        os.makedirs(d)
+    out, code, _ = save("ACME_API_KEY", "clients-key-4444-abcd", clients, "-p")
+    out2, code2, _ = save("DATABASE_URL", "postgres://thing-5555", old_thing, "-p")
+    os.rename(old_thing, thing)
+    r = qenv("mv", old_thing, cwd=thing)
+    got, got_sibling = vals(thing), vals(sibling)
+    check("mv OLD inside a folder with values: moves them to the folder it runs in, not the one above",
+          code == code2 == 0 and r.returncode == 0
+          and r.stderr.decode() == f"moved DATABASE_URL from {disp(old_thing)} to {disp(thing)}\n"
+          and got.startswith("postgres://thing-5555|clients-key-4444-abcd|")
+          and got_sibling.startswith("postgres://global-0000|clients-key-4444-abcd|"),
+          (out, out2, r, got, got_sibling))
+    # The same with a name the folder above has too: no clash, since they're
+    # different folders, and the folder above keeps its own value.
+    os.rename(thing, old_thing)
+    r = qenv("mv", thing, old_thing)
+    out, code, _ = save("ACME_API_KEY", "thing-key-6666-abcd", old_thing, "-p")
+    os.rename(old_thing, thing)
+    r2 = qenv("mv", old_thing, cwd=thing)
+    got, got_sibling = vals(thing), vals(sibling)
+    check("mv OLD inside a folder with values: a name the folder above has isn't a clash",
+          r.returncode == code == r2.returncode == 0
+          and got.startswith("postgres://thing-5555|thing-key-6666-abcd|")
+          and got_sibling.startswith("postgres://global-0000|clients-key-4444-abcd|"),
+          (r, out, r2, got, got_sibling))
+    r, r2 = qenv("forget", clients), qenv("forget", thing)
+    check("mv OLD inside a folder with values: cleaned up", r.returncode == r2.returncode == 0, (r, r2))
 
     # 5
     r = qenv("forget", shop2, "DATABASE_URL", "NOPE")

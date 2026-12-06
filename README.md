@@ -9,8 +9,9 @@ disk, and pasting it into a coding agent's chat sends it to the agent.
 
 - **`qenv`** is for secrets you reuse. You save each one once, in the keyring your
   system already has, and commands you start with `qenv run` get it as an
-  environment variable. When their output isn't going to your terminal (a pipe,
-  a file, or a coding agent reading it), `qenv run` masks the value.
+  environment variable. When their output isn't going to a terminal (a pipe, a
+  file, or a coding agent such as Claude Code reading it), `qenv run` masks the
+  value.
 - **`qe`** is for a secret you need once. Put `@` where it goes, and `qe` asks for
   it in a hidden prompt, then runs the command with it filled in. Nothing is
   stored.
@@ -111,9 +112,11 @@ Values stay in your system keyring, which encrypts them on disk, until you
 delete them with `qenv rm API_TOKEN`. Inside a git repository, `qenv set`
 saves the value for that project instead (next section).
 
-When the command's output isn't going to your terminal (a pipe, a file, or a
-coding agent capturing it), `qenv run` replaces the values in it with
-`[qenv:NAME]`. Output to your terminal is left alone.
+When the command's output isn't going to a terminal (a pipe, a file, or a
+coding agent such as Claude Code capturing it), `qenv run` replaces the values
+in it with `[qenv:NAME]`. Output to your terminal is left alone. Some agents run
+commands in a terminal of their own; [Masking](#masking-what-it-catches) says
+how to check yours.
 
 ## Projects
 
@@ -149,8 +152,9 @@ repository and cleaning up old values are covered in
 
 Saving a secret with `qenv set` means you never paste it into the chat, and an
 agent can still use it: commands it starts with `qenv run` get the values, and
-the output it reads back has them masked. Add something like this to
-`~/.claude/CLAUDE.md` (or your agent's equivalent):
+the output it reads back has them masked, as long as it runs commands without a
+terminal, as Claude Code does ([how to check](#masking-what-it-catches)). Add
+something like this to `~/.claude/CLAUDE.md` (or your agent's equivalent):
 
 ```markdown
 ## Secrets (qenv)
@@ -188,8 +192,9 @@ qenv env                 # export lines, for eval "$(qenv env)"
 - `qenv run` passes every global value plus the values of every project it runs
   in, and they replace variables of the same name already in your environment.
   `qenv run --no-mask` turns masking off.
-- `qenv set` asks with the same prompt as `qe`. Like `qe`, it needs an
-  interactive terminal, so scripts and coding agents can't save secrets.
+- `qenv set` asks with the same prompt as `qe`, on the terminal it was started
+  from. Commands started without one, such as cron jobs or the commands Claude
+  Code runs, can't save secrets.
 - `qenv rm` and `qenv forget` don't ask before deleting.
 - `qenv --help` prints the usage.
 
@@ -320,13 +325,24 @@ since a cloned repository's config can make git run code.
 - If you delete a worktree's folder yourself rather than with
   `git worktree remove`, run `git worktree prune`. Until then, git's record of
   it still vouches for a `.git` file at that path.
+- Those records live inside the repository's folder. So files someone else made
+  that sit inside one of your projects, such as a repository you cloned into
+  it, can vouch for a folder elsewhere, which then gets that project's values.
+  Keep repositories you don't trust outside your project folders.
+- Looking at `.git` files and their records has a one-second budget and a limit
+  of eight `.git` files, so a slow network drive or a download full of `.git`
+  files can't stall `qenv`. Past either, the folder it stopped at counts as a
+  repository of its own. If that's a worktree, it doesn't get its main
+  repository's values, and `qenv set` saves for that folder rather than one
+  further up.
 
 ### Masking: what it catches
 
 `qenv run` replaces the values it passes with `[qenv:NAME]` in the command's
 stdout and stderr when they **aren't going to a terminal**: a pipe, a file, or a
-coding agent capturing the output. Output going to your terminal is left alone,
-so colours and progress bars keep working. `--no-mask` turns masking off.
+coding agent such as Claude Code capturing the output. Output going to your
+terminal is left alone, so colours and progress bars keep working. `--no-mask`
+turns masking off.
 
 Masking is a safety net, not a guarantee:
 
@@ -334,6 +350,11 @@ Masking is a safety net, not a guarantee:
   URL-escaping.
 - Values shorter than 8 characters aren't masked, since they'd also match
   ordinary text.
+- Any terminal counts, including one a program sets up for the command. tmux,
+  `script` and some coding agents run commands in such a terminal, so their
+  output isn't masked. To check an agent, have it run
+  `test -t 1 || test -t 2 && echo terminal`: if that prints `terminal`, some of
+  its output isn't masked.
 - Only the command's stdout and stderr are masked, not files it opens itself or
   data it sends elsewhere.
 - The command's stdout or stderr redirected to a file is masked too, so
@@ -415,7 +436,8 @@ see folder values at all, so it can't change or delete them either.
   they also cancel. Backspace and Ctrl-U edit as usual.
 - The command then replaces `qe`: it runs in your terminal, and its exit code is
   yours.
-- `qe` needs an interactive terminal, so scripts and coding agents can't use it.
+- `qe` asks on the terminal it was started from, so commands started without
+  one, such as cron jobs or the commands Claude Code runs, can't use it.
 - `qe` and `qenv` are independent: `qe` doesn't read what `qenv` saves.
 
 ### Exit codes
@@ -465,7 +487,7 @@ with `qe` for one-off secrets.
 | Secrets pasted into an agent's chat | ✓ you save them with `qenv set` instead |
 | Secrets leaking into an agent's transcript | mostly: masked when run via `qenv run` (see [its limits](#masking-what-it-catches)) |
 | Plaintext `.env` files and config | ✓ the keyring encrypts them at rest |
-| A cloned or downloaded folder getting the values of a project it isn't inside | ✓ only the folders on its own path apply, and `.git` files count only when git's records vouch for them |
+| A cloned or downloaded folder getting the values of a project it isn't inside | mostly: only the folders on its own path apply, and `.git` files count only when git's records vouch for them, which files inside a project can do (see [Projects in detail](#projects-in-detail)) |
 | A new folder at a path that used to have values | ✗ it gets them; `qenv forget` values you no longer need |
 | A command run with `qenv run` misusing a secret | ✗ every command gets every global variable and its folders' values |
 | Other programs running as you while the keyring is unlocked | ✗ they can read the keyring too |
